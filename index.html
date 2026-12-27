@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pemilah Jeruk</title>
+<title>Pemilah Jeruk (Serverless API)</title>
 <style>
   :root { --bg:#f6f5f0; --fg:#1d2a1f; --card:#fff; --line:#d5d9cc; --ok:#2f7d32; --warn:#c98a00; --bad:#c62828; color-scheme: light; }
   @media (prefers-color-scheme: dark) {
@@ -23,7 +23,7 @@
   button { padding:10px 16px; border:0; border-radius:8px; background:var(--ok); color:#fff; font-size:1rem; cursor:pointer; }
   button:focus-visible, input:focus-visible { outline:3px solid var(--warn); }
   small { opacity:.75; }
-  #log { font-size:.85rem; max-height:110px; overflow:auto; white-space:pre-wrap; }
+  #log { font-size:.85rem; max-height:120px; overflow:auto; white-space:pre-wrap; }
 </style>
 </head>
 <body>
@@ -36,159 +36,206 @@
 
 <div class="card">
   <div>Hasil: <span id="hasil" class="hasil">-</span></div>
-  <small id="status">Tekan "Mulai" untuk menyalakan kamera.</small>
+  <small id="status">Isi API Key lalu tekan "Mulai".</small>
   <p><button id="mulai">Mulai</button></p>
 </div>
 
 <div class="card">
-  <strong>Pengaturan</strong>
-  <label>Batas hue masak/mentah: <span id="hv">60</span>° <small>(hue di bawah batas = masak, di atas = mentah)</small>
-    <input type="range" id="batas" min="30" max="110" value="60"></label>
-  <label>Ambang piksel busuk: <span id="bv">25</span>% <small>(gelap/jamur di atas batas = busuk)</small>
-    <input type="range" id="batasBusuk" min="10" max="60" value="25"></label>
+  <strong>Pengaturan Roboflow & MQTT</strong>
+  <label>API Key Roboflow
+    <input type="text" id="apiKey" placeholder="rf_xxxxxxxxxxxx"></label>
+  <label>Model ID
+    <input type="text" id="modelId" value="jeruk-8yiqz"></label>
+  <label>Versi
+    <input type="text" id="version" value="2"></label>
+  <label>Interval kirim frame: <span id="iv">700</span> ms
+    <input type="range" id="intervalMs" min="350" max="2000" step="50" value="700"></label>
+  <label>Batas confidence: <span id="cv">50</span>%
+    <input type="range" id="minConf" min="25" max="90" value="50"></label>
   <label>Alamat broker MQTT (wss)
     <input type="text" id="broker" value="wss://broker.emqx.io:8084/mqtt"></label>
-  <label>Topik (ganti dengan nama unikmu!)
+  <label>Topik MQTT
     <input type="text" id="topik"></label>
   <small id="mq">MQTT: belum terhubung</small>
 </div>
 
 <div class="card"><strong>Log</strong><div id="log"></div></div>
 
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const video = $('v'), ov = $('ov'), octx = ov.getContext('2d');
-const work = document.createElement('canvas'), wctx = work.getContext('2d', { willReadFrequently: true });
+const cap = document.createElement('canvas'), cctx = cap.getContext('2d');
 
-const KELAS = ['orange', 'apple', 'sports ball'];
-const STABIL = 3;
+const STABIL = 2;
 const JEDA_KIRIM = 2500;
 
-let model, client, streak = 0, lastLabel = null, lastSent = 0;
+let client, busy = false, running = false;
+let streak = 0, lastLabel = null, lastSent = 0;
 
-function log(t) { const l = $('log'); l.textContent = new Date().toLocaleTimeString() + '  ' + t + '\n' + l.textContent; }
+function log(t) {
+  const l = $('log');
+  l.textContent = new Date().toLocaleTimeString() + '  ' + t + '\n' + l.textContent;
+}
 
-try { $('topik').value = localStorage.getItem('topik') || ''; } catch (e) {}
+try {
+  $('topik').value = localStorage.getItem('topik') || '';
+  $('apiKey').value = localStorage.getItem('rf_key') || '';
+  $('modelId').value = localStorage.getItem('rf_model') || 'jeruk-8yiqz';
+  $('version').value = localStorage.getItem('rf_ver') || '2';
+} catch (e) {}
 if (!$('topik').value) $('topik').value = 'jeruk-' + Math.random().toString(36).slice(2, 8) + '/sortir';
-$('batas').oninput = e => $('hv').textContent = e.target.value;
-$('batasBusuk').oninput = e => $('bv').textContent = e.target.value;
+
+$('minConf').oninput = e => $('cv').textContent = e.target.value;
+$('intervalMs').oninput = e => $('iv').textContent = e.target.value;
+
+function simpan() {
+  try {
+    localStorage.setItem('topik', $('topik').value.trim());
+    localStorage.setItem('rf_key', $('apiKey').value.trim());
+    localStorage.setItem('rf_model', $('modelId').value.trim());
+    localStorage.setItem('rf_ver', $('version').value.trim());
+  } catch (e) {}
+}
 
 function sambungMQTT() {
-  try { localStorage.setItem('topik', $('topik').value); } catch (e) {}
+  simpan();
   if (client) client.end(true);
-  client = mqtt.connect($('broker').value, { clientId: 'web-' + Math.random().toString(16).slice(2, 8), reconnectPeriod: 3000 });
+  client = mqtt.connect($('broker').value.trim(), {
+    clientId: 'web-' + Math.random().toString(16).slice(2, 8),
+    reconnectPeriod: 3000
+  });
   client.on('connect', () => { $('mq').textContent = 'MQTT: terhubung'; log('MQTT terhubung'); });
   client.on('close', () => $('mq').textContent = 'MQTT: terputus, mencoba lagi...');
   client.on('error', e => log('MQTT error: ' + e.message));
 }
 
-function analisisBuah(b, batasHue) {
-  const [x, y, w, h] = b;
-  const cx = x + w * 0.25, cy = y + h * 0.25, cw = Math.max(8, w * 0.5), ch = Math.max(8, h * 0.5);
-  work.width = 32; work.height = 32;
-  wctx.drawImage(video, cx, cy, cw, ch, 0, 0, 32, 32);
-  const d = wctx.getImageData(0, 0, 32, 32).data;
-
-  let total = 0, busukPx = 0, kuningPx = 0, hijauPx = 0;
-  let sx = 0, sy = 0, nHue = 0;
-
-  for (let i = 0; i < d.length; i += 4) {
-    const r = d[i] / 255, g = d[i + 1] / 255, bl = d[i + 2] / 255;
-    const mx = Math.max(r, g, bl), mn = Math.min(r, g, bl), df = mx - mn;
-    total++;
-
-    const gelap = mx < 0.22;
-    const jamurPucat = mx > 0.001 && (df / mx) < 0.20 && mx < 0.72;
-    if (gelap || jamurPucat) {
-      busukPx++;
-      continue;
-    }
-
-    if (df / mx < 0.25) continue;
-    let hue;
-    if (mx === r) hue = ((g - bl) / df) % 6;
-    else if (mx === g) hue = (bl - r) / df + 2;
-    else hue = (r - g) / df + 4;
-    hue *= 60;
-    if (hue < 0) hue += 360;
-
-    const rad = hue * Math.PI / 180;
-    sx += Math.cos(rad); sy += Math.sin(rad); nHue++;
-
-    if (hue < batasHue) kuningPx++;
-    else hijauPx++;
-  }
-
-  if (total === 0) return null;
-  const rasioBusuk = (busukPx / total) * 100;
-  let avgHue = null;
-  if (nHue >= 10) {
-    avgHue = Math.atan2(sy, sx) * 180 / Math.PI;
-    if (avgHue < 0) avgHue += 360;
-  }
-  return { rasioBusuk, kuningPx, hijauPx, avgHue };
+function normalisasiKelas(raw) {
+  const s = (raw || '').toLowerCase();
+  if (s.includes('busuk')) return 'busuk';
+  if (s.includes('matang') || s.includes('masak') || s.includes('ripe')) return 'masak';
+  if (s.includes('mentah') || s.includes('unripe')) return 'mentah';
+  return s;
 }
 
-async function loop() {
-  const preds = await model.detect(video);
-  const jeruk = preds.filter(p => KELAS.includes(p.class) && p.score > 0.4).sort((a, b) => b.score - a.score)[0];
-  ov.width = video.videoWidth; ov.height = video.videoHeight; octx.clearRect(0, 0, ov.width, ov.height);
+async function kirimFrame(apiKey, modelId, version) {
+  const w = 416, h = 416;
+  cap.width = w; cap.height = h;
+  cctx.drawImage(video, 0, 0, w, h);
 
-  let label = null, info = '';
-  if (jeruk) {
-    const batasHue = +$('batas').value;
-    const batasBusuk = +$('batasBusuk').value;
-    const res = analisisBuah(jeruk.bbox, batasHue);
-    if (res) {
-      if (res.rasioBusuk >= batasBusuk) {
-        label = 'busuk';
-      } else if (res.kuningPx + res.hijauPx >= 10) {
-        label = res.kuningPx >= res.hijauPx ? 'masak' : 'mentah';
-      }
-      if (label) {
-        const warna = label === 'busuk' ? '#ef5350' : (label === 'masak' ? '#ffc107' : '#4caf50');
-        octx.strokeStyle = warna;
-        octx.lineWidth = 5;
-        octx.strokeRect(...jeruk.bbox);
-        const hText = res.avgHue !== null ? Math.round(res.avgHue) + '°' : '-';
-        info = `${label} (${hText}, busuk ${Math.round(res.rasioBusuk)}%)`;
-        octx.font = '24px sans-serif';
-        octx.fillStyle = warna;
-        octx.fillText(info, jeruk.bbox[0] + 6, Math.max(28, jeruk.bbox[1] + 28));
+  const dataUrl = cap.toDataURL('image/jpeg', 0.72);
+  const base64 = dataUrl.split(',')[1];
+
+  const t0 = performance.now();
+  const res = await fetch(`https://serverless.roboflow.com/${encodeURIComponent(modelId)}/${encodeURIComponent(version)}`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/x-www-form-urlencoded'
+    },
+    body: base64
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`HTTP ${res.status} ${errText.slice(0, 80)}`);
+  }
+  const data = await res.json();
+  return { data, ms: Math.round(performance.now() - t0) };
+}
+
+async function tick() {
+  if (!running) return;
+  if (busy) {
+    setTimeout(tick, 120);
+    return;
+  }
+
+  busy = true;
+  try {
+    const apiKey = $('apiKey').value.trim();
+    const modelId = $('modelId').value.trim();
+    const version = $('version').value.trim();
+    const minConf = +$('minConf').value / 100;
+
+    const { data, ms } = await kirimFrame(apiKey, modelId, version);
+    const preds = Array.isArray(data.predictions) ? data.predictions : [];
+    const best = preds
+      .filter(p => (p.confidence ?? 0) >= minConf)
+      .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))[0];
+
+    ov.width = video.videoWidth || 640;
+    ov.height = video.videoHeight || 480;
+    octx.clearRect(0, 0, ov.width, ov.height);
+
+    let label = null, info = '';
+    if (best) {
+      label = normalisasiKelas(best.class);
+      const warna = label === 'busuk' ? '#ef5350' : (label === 'masak' ? '#ffc107' : '#4caf50');
+
+      const sx = ov.width / 416;
+      const sy = ov.height / 416;
+      const bw = (best.width || 0) * sx;
+      const bh = (best.height || 0) * sy;
+      const bx = (best.x || 0) * sx - bw / 2;
+      const by = (best.y || 0) * sy - bh / 2;
+
+      octx.strokeStyle = warna;
+      octx.lineWidth = 5;
+      octx.strokeRect(bx, by, bw, bh);
+
+      info = `${label} (${Math.round(best.confidence * 100)}%, ${ms}ms)`;
+      octx.font = '24px sans-serif';
+      octx.fillStyle = warna;
+      octx.fillText(info, Math.max(4, bx + 6), Math.max(28, by - 8));
+    }
+
+    const el = $('hasil');
+    el.textContent = label || '-';
+    el.className = 'hasil ' + (label || '');
+
+    streak = (label && label === lastLabel) ? streak + 1 : (label ? 1 : 0);
+    lastLabel = label;
+
+    if (label && streak >= STABIL && Date.now() - lastSent > JEDA_KIRIM) {
+      lastSent = Date.now();
+      const topik = $('topik').value.trim();
+      if (client && client.connected) {
+        client.publish(topik, label);
+        log(`Kirim: ${label} [${info}]`);
+      } else {
+        log(`Skip MQTT: ${label}`);
       }
     }
+  } catch (e) {
+    log('API error: ' + e.message);
+  } finally {
+    busy = false;
+    if (running) setTimeout(tick, +$('intervalMs').value);
   }
-
-  const el = $('hasil');
-  el.textContent = label || '-';
-  el.className = 'hasil ' + (label || '');
-
-  streak = (label && label === lastLabel) ? streak + 1 : (label ? 1 : 0);
-  lastLabel = label;
-  if (label && streak >= STABIL && Date.now() - lastSent > JEDA_KIRIM) {
-    lastSent = Date.now();
-    if (client && client.connected) { client.publish($('topik').value, label); log('Kirim: ' + label + (info ? ' [' + info + ']' : '')); }
-    else log('Tidak terkirim (MQTT belum terhubung): ' + label);
-  }
-  setTimeout(loop, 150);
 }
 
 $('mulai').onclick = async () => {
+  const apiKey = $('apiKey').value.trim();
+  if (!apiKey) {
+    $('status').textContent = 'Isi API Key Roboflow dulu.';
+    return;
+  }
   $('mulai').disabled = true;
+  simpan();
   try {
     $('status').textContent = 'Menyalakan kamera...';
-    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment' },
+      audio: false
+    });
     await video.play();
-    $('status').textContent = 'Memuat model deteksi (butuh internet, tunggu sebentar)...';
-    model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
     sambungMQTT();
-    $('status').textContent = 'Berjalan. Arahkan kamera ke jeruk.';
-    loop();
+    running = true;
+    $('status').textContent = 'Berjalan via Serverless Roboflow.';
+    tick();
   } catch (e) {
-    $('status').textContent = 'Gagal: ' + e.message + ' (pastikan halaman dibuka lewat HTTPS dan kamera diizinkan)';
+    $('status').textContent = 'Gagal: ' + e.message;
     $('mulai').disabled = false;
   }
 };
